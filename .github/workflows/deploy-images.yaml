@@ -1,0 +1,205 @@
+name: Deploy images
+
+# Reusable build for apps deployed by Flux image automation in vietz-dev/homelab.
+#
+# Every run builds all images of one app from the calling commit, tags them
+# <YYYYMMDDHHmmss>-<sha7> (UTC commit time), pushes them to ghcr.io and then
+# signs a POST to the app's Flux Receiver so the cluster scans immediately.
+# The last entry of `images` is the signal image: it is pushed only after all
+# other images succeeded, and Flux watches only it. No `latest` tag is pushed.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: Flux namespace of the app in the homelab (also the Receiver prefix).
+        required: true
+        type: string
+      images:
+        description: >-
+          JSON array of images, signal image last. Each entry: name (package
+          under ghcr.io/<owner>/), optional context (default "."), file
+          (default "<context>/Dockerfile"), target, build-args (newline list).
+        required: true
+        type: string
+      platforms:
+        description: Target platforms for docker buildx.
+        required: false
+        type: string
+        default: linux/amd64
+      webhook-url:
+        description: Public base URL of the Flux notification-controller webhook.
+        required: false
+        type: string
+        default: https://flux-webhook.vietz.dev
+    secrets:
+      flux-webhook-token:
+        description: Shared HMAC token of the image Receivers (OpenBao kv/infrastructure/flux/image-webhook).
+        required: false
+    outputs:
+      tag:
+        description: The pushed image tag.
+        value: ${{ jobs.prepare.outputs.tag }}
+
+permissions: {}
+
+jobs:
+  prepare:
+    name: Prepare tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      others: ${{ steps.plan.outputs.others }}
+      signal: ${{ steps.plan.outputs.signal }}
+      has-others: ${{ steps.plan.outputs.has-others }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Plan images and tag
+        id: plan
+        env:
+          IMAGES: ${{ inputs.images }}
+          APP: ${{ inputs.app }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$APP" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]]; then
+            echo "::error::app must be a Kubernetes namespace name, got '$APP'"; exit 1
+          fi
+          normalized="$(jq -c '
+            if type != "array" or length == 0 then error("images must be a non-empty JSON array") else . end
+            | map(
+                if (.name | type) != "string" or (.name | test("^[a-z0-9][a-z0-9._/-]*$") | not)
+                then error("every image needs a lowercase name") else . end
+                | .context = (.context // ".")
+                | .file = (.file // (.context + "/Dockerfile"))
+                | .target = (.target // "")
+                | ."build-args" = (."build-args" // "")
+              )' <<<"$IMAGES")"
+          ts="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d%H%M%S)"
+          tag="${ts}-${GITHUB_SHA::7}"
+          {
+            echo "tag=$tag"
+            echo "others=$(jq -c '{include: .[:-1]}' <<<"$normalized")"
+            echo "signal=$(jq -c '{include: .[-1:]}' <<<"$normalized")"
+            echo "has-others=$(jq 'length > 1' <<<"$normalized")"
+          } >> "$GITHUB_OUTPUT"
+          echo "### Tag \`$tag\`" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.[] | "- ghcr.io/'"$GITHUB_REPOSITORY_OWNER"'/\(.name)"' <<<"$normalized" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    if: needs.prepare.outputs.has-others == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push the image and its build cache to ghcr.io
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.prepare.outputs.others) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          build-args: ${{ matrix.build-args }}
+          platforms: ${{ inputs.platforms }}
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:${{ needs.prepare.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:buildcache
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
+
+  signal:
+    name: Build ${{ matrix.name }} (signal)
+    needs: [prepare, build]
+    # Runs after all other images were pushed, or when there are none.
+    if: >-
+      !cancelled() && needs.prepare.result == 'success'
+      && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push the image and its build cache to ghcr.io
+    strategy:
+      matrix: ${{ fromJSON(needs.prepare.outputs.signal) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          build-args: ${{ matrix.build-args }}
+          platforms: ${{ inputs.platforms }}
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:${{ needs.prepare.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:buildcache
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
+
+  notify:
+    name: Notify Flux
+    needs: [prepare, signal]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Signed POST to the image Receiver
+        env:
+          TOKEN: ${{ secrets.flux-webhook-token }}
+          APP: ${{ inputs.app }}
+          BASE_URL: ${{ inputs.webhook-url }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::flux-webhook-token is not set; Flux picks up $TAG at its next scan (10 min)."
+            exit 0
+          fi
+          # Flux derives the hook path as sha256(token + receiver name + namespace).
+          path="$(printf '%s%s%s' "$TOKEN" "$APP-images" "$APP" | sha256sum | cut -d' ' -f1)"
+          body="$(jq -cn --arg app "$APP" --arg tag "$TAG" --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
+            '{app: $app, tag: $tag, repository: $repo, sha: $sha}')"
+          signature="$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$TOKEN" -r | cut -d' ' -f1)"
+          status="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 -X POST \
+            -H 'Content-Type: application/json' -H "X-Signature: sha256=$signature" \
+            --data "$body" "$BASE_URL/hook/$path" || true)"
+          if [ "$status" = "200" ]; then
+            echo "Flux Receiver $APP/$APP-images accepted $TAG."
+          else
+            echo "::warning::Flux Receiver $APP/$APP-images answered HTTP $status; Flux picks up $TAG at its next scan (10 min)."
+          fi
