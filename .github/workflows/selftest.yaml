@@ -1,0 +1,21 @@
+name: Self-test
+
+# Manual end-to-end run of deploy-images.yaml with two throwaway images
+# (ghcr.io/vietz-dev/workflows-selftest-{a,b}). The Flux notify step warns:
+# no cluster app named "selftest" exists.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  deploy:
+    permissions:
+      contents: read
+      packages: write # push the throwaway images to ghcr.io
+    uses: ./.github/workflows/deploy-images.yaml
+    with:
+      app: selftest
+      images: >-
+        [{"name": "workflows-selftest-a", "context": "selftest", "build-args": "MESSAGE=a"},
+         {"name": "workflows-selftest-b", "context": "selftest", "build-args": "MESSAGE=b"}]
