@@ -13,7 +13,7 @@ jobs:
     permissions:
       contents: read
       packages: write # push the throwaway images to ghcr.io
-    uses: ./.github/workflows/deploy-images.yaml
+    uses: ./.github/workflows/deploy-images.yaml # zizmor: ignore[self-repository] actionlint rejects the $/ form
     with:
       app: selftest
       images: >-
