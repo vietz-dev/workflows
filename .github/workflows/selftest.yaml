@@ -47,8 +47,15 @@ jobs:
           ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          jobs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
-            --jq '.jobs[] | [.name, .conclusion // "none"] | @tsv')"
+          # The jobs API can lag behind the needs graph: wait until both
+          # Notify Flux jobs have a recorded conclusion.
+          for _ in $(seq 1 24); do
+            jobs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+              --jq '.jobs[] | [.name, .conclusion // "none"] | @tsv')"
+            pending="$(awk -F'\t' '$1 ~ / \/ Notify Flux$/ && $2 == "none"' <<<"$jobs")"
+            [ -z "$pending" ] && break
+            sleep 5
+          done
           echo "$jobs"
           fail=0
           for caller in deploy deploy-single; do
