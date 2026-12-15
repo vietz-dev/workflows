@@ -175,6 +175,12 @@ jobs:
   notify:
     name: Notify Flux
     needs: [prepare, signal]
+    # Explicit condition: with a single image `build` is skipped, and GitHub
+    # would otherwise skip this job too, because a job without `if` requires
+    # every transitive predecessor to have succeeded.
+    if: >-
+      !cancelled() && needs.prepare.result == 'success'
+      && needs.signal.result == 'success'
     runs-on: ubuntu-latest
     permissions: {}
     steps:

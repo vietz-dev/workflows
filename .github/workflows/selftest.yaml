@@ -1,8 +1,10 @@
 name: Self-test
 
-# Manual end-to-end run of deploy-images.yaml with two throwaway images
-# (ghcr.io/vietz-dev/workflows-selftest-{a,b}). The Flux notify step warns:
-# no cluster app named "selftest" exists.
+# Manual end-to-end run of deploy-images.yaml with throwaway images
+# (ghcr.io/vietz-dev/workflows-selftest-{a,b,single}): once with two images,
+# once with exactly one (no `build` job). No token is passed, so the Flux
+# notify step only warns and never calls a Receiver; no cluster app named
+# "selftest" exists. The `assert` job checks that Notify Flux ran in both cases.
 on:
   workflow_dispatch:
 
@@ -19,3 +21,43 @@ jobs:
       images: >-
         [{"name": "workflows-selftest-a", "context": "selftest", "build-args": "MESSAGE=a"},
          {"name": "workflows-selftest-b", "context": "selftest", "build-args": "MESSAGE=b"}]
+
+  deploy-single:
+    permissions:
+      contents: read
+      packages: write # push the throwaway image to ghcr.io
+    uses: ./.github/workflows/deploy-images.yaml # zizmor: ignore[self-repository] actionlint rejects the $/ form
+    with:
+      app: selftest
+      images: >-
+        [{"name": "workflows-selftest-single", "context": "selftest", "build-args": "MESSAGE=single"}]
+
+  assert:
+    name: Assert Notify Flux ran
+    needs: [deploy, deploy-single]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read # list the jobs of this run
+    steps:
+      - name: Check Notify Flux in both deploys
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          jobs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '.jobs[] | [.name, .conclusion // "none"] | @tsv')"
+          echo "$jobs"
+          fail=0
+          for caller in deploy deploy-single; do
+            conclusion="$(awk -F'\t' -v n="$caller / Notify Flux" '$1 == n {print $2}' <<<"$jobs")"
+            if [ "$conclusion" = "success" ]; then
+              echo "$caller: Notify Flux succeeded."
+            else
+              echo "::error::$caller: Notify Flux concluded '${conclusion:-missing}', expected success."
+              fail=1
+            fi
+          done
+          exit "$fail"
